@@ -7,6 +7,7 @@ A comprehensive Flutter SDK for video player analytics and event tracking, desig
 - **Comprehensive Event Tracking**: Monitor all video player events including play, pause, seeking, buffering, and more
 - **Real-time Analytics**: Track view watch time, player state changes, and user engagement metrics
 - **Flexible Configuration**: Customizable workspace IDs, beacon URLs, and custom data fields
+- **Automatic Media ID**: FastPix streams are matched to their media without passing a media ID
 - **Lifecycle Management**: Automatic app lifecycle handling and session management
 - **Cross-platform Support**: Works seamlessly on both iOS and Android platforms
 - **Performance Optimized**: Efficient event dispatching and state management
@@ -18,7 +19,7 @@ Add the following dependency to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  fastpix_flutter_core_data: ^2.0.0
+  fastpix_flutter_core_data: ^2.0.2
 ```
 
 Then run:
@@ -38,8 +39,8 @@ final metrics = FastPixMetricsBuilder()
   .setPlayerObserver(myPlayerObserver) // your impl of PlayerObserver
   .setMetricsConfiguration(MetricsConfiguration(
     workspaceId: 'your-workspace-id',
-    beaconUrl: 'https://your-beacon-url.com',
-    viewerId: 'user-123',
+    beaconUrl: 'anlytix.io',
+    viewerId: '3f2b8c1e-7a4d-4e96-b0c5-9d1e6f2a8b47',
     videoData: VideoData(
       videoId: 'movie-42',
       videoTitle: 'Trailer',
@@ -73,7 +74,7 @@ class FastPixMetrics {
 
   // Flush pending events and finalize the view. Pass `playheadOverride`
   // to record a final playhead value when the player is being torn down.
-  Future<void> dispose(bool emitViewCompleted, {int? playheadOverride});
+  Future<void> dispose(bool force, {int? playheadOverride});
 }
 ```
 
@@ -95,7 +96,7 @@ class MetricsConfiguration {
 #### PlayerEvent
 Enumeration of all supported video player events:
 
-- `play` - Video playback started *(automatically triggers viewBegin and playerReady)*
+- `play` - Video playback started
 - `pause` - Video playback paused
 - `playing` - Video is currently playing
 - `seeking` - User is seeking to a new position
@@ -103,12 +104,15 @@ Enumeration of all supported video player events:
 - `buffering` - Video is buffering
 - `buffered` - Buffering completed
 - `variantChanged` - Video quality/bitrate changed
-- `viewBegin` - Video view session started *(handled automatically by SDK)*
+- `viewBegin` - Video view session started. Dispatch it once per view, after `playerReady`
 - `viewCompleted` - Video view session completed
-- `playerReady` - Player is ready to play *(handled automatically by SDK)*
+- `playerReady` - Player is ready to play. Dispatch it first
 - `ended` - Video playback ended
 - `error` - Player error occurred
 - `pulse` - Periodic heartbeat event
+- `requestCompleted` - A network request finished *(for FastPix streams, the SDK also sends one per view for the media ID)*
+- `requestCanceled` - A network request was canceled
+- `requestFailed` - A network request failed
 
 ### Builder Pattern
 
@@ -117,8 +121,8 @@ final metrics = FastPixMetricsBuilder()
   .setPlayerObserver(myPlayerObserver)
   .setMetricsConfiguration(MetricsConfiguration(
     workspaceId: 'workspace-123',
-    beaconUrl: 'https://analytics.example.com',
-    viewerId: 'user-456',
+    beaconUrl: 'anlytix.io',
+    viewerId: '3f2b8c1e-7a4d-4e96-b0c5-9d1e6f2a8b47',
     playerData: playerData,
     videoData: videoData,
     customData: customData,
@@ -221,7 +225,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   void _initializePlayer() {
     _betterPlayerController = BetterPlayerController(
-      BetterPlayerConfiguration(autoPlay: true, looping: false),
+      const BetterPlayerConfiguration(autoPlay: true, looping: false),
       betterPlayerDataSource: BetterPlayerDataSource(
         BetterPlayerDataSourceType.network,
         widget.video.url,
@@ -233,7 +237,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _fastPixPlayer = FastPixBaseVideoPlayerBuilder(
       playerController: _betterPlayerController,
       workspaceId: 'your-workspace-id',
-      viewerId: Uuid().v4(),
+      beaconUrl: 'anlytix.io',
+      viewerId: const Uuid().v4(),
     )
       .setVideoData(VideoData(
         videoId: widget.video.id,
@@ -284,12 +289,16 @@ If you skip this wiring, `playerWidth()` / `playerHeight()` will return `null` a
 ### Required Parameters
 
 - **workspaceId**: Unique identifier for your workspace/application
-- **beaconUrl**: Endpoint URL for sending analytics data
-- **viewerId**: Unique identifier for the current user/viewer
+- **beaconUrl**: Domain that receives analytics data, without `https://` (for example `anlytix.io`). Events are sent to `https://<workspaceId>.<beaconUrl>`
+- **viewerId**: Unique identifier for the current viewer. Use a UUID, and keep it the same for that viewer
 
 ### Important Note
 
-**Automatic Event Handling**: The SDK automatically manages `viewBegin` and `playerReady` events when you dispatch the `play` event. Developers only need to dispatch the `play` event - the SDK handles the rest internally for optimal analytics tracking.
+**Starting a view**: Dispatch `playerReady` and then `viewBegin` before `play`. The SDK does not send them for you.
+
+### FP Media ID
+
+For FastPix streams (`https://stream.fastpix.*/<playback-id>.m3u8`) you don't need to pass a media ID. After `viewBegin`, the SDK requests the stream's manifest once and sends FastPix the details it uses to look up the media ID. Streams served from a custom domain are not covered. If the request fails, the rest of the view is still reported.
 
 ### Optional Parameters
 
@@ -301,8 +310,8 @@ If you skip this wiring, `playerWidth()` / `playerHeight()` will return `null` a
 ### Environment Setup
 
 1. **Workspace Configuration**: Set up your analytics workspace and obtain the workspace ID
-2. **Beacon Endpoint**: Configure your analytics server endpoint
-3. **User Identification**: Implement a system to generate unique viewer IDs
+2. **Beacon Domain**: Set the domain that receives your analytics data
+3. **Viewer Identification**: Generate a UUID for each viewer and reuse it across sessions
 
 ## Examples
 
@@ -327,8 +336,8 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       .setPlayerObserver(observer)
       .setMetricsConfiguration(MetricsConfiguration(
         workspaceId: 'video-app-123',
-        beaconUrl: 'https://analytics.videoapp.com',
-        viewerId: 'user-${DateTime.now().millisecondsSinceEpoch}',
+        beaconUrl: 'anlytix.io',
+        viewerId: '3f2b8c1e-7a4d-4e96-b0c5-9d1e6f2a8b47',
         videoData: VideoData(
           videoId: 'movie-42',
           videoSourceUrl: 'https://stream.example.com/movie.m3u8',
@@ -371,8 +380,8 @@ final metrics = FastPixMetricsBuilder()
   .setPlayerObserver(observer)
   .setMetricsConfiguration(MetricsConfiguration(
     workspaceId: 'workspace-123',
-    beaconUrl: 'https://beacon.example.com',
-    viewerId: 'user-789',
+    beaconUrl: 'anlytix.io',
+    viewerId: '3f2b8c1e-7a4d-4e96-b0c5-9d1e6f2a8b47',
     customData: customData,
   ))
   .build();

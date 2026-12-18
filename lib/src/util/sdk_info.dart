@@ -1,7 +1,8 @@
 
 class SdkInfo {
   static SdkInformationModel getPackageInformation() {
-    final sdkInformation = SdkInformationModel("flutter_core_sdk", "1.0.0");
+    // Keep in step with `version:` in pubspec.yaml (checked by a test).
+    const sdkInformation = SdkInformationModel("flutter_core_sdk", "2.0.2");
     return sdkInformation;
   }
 }

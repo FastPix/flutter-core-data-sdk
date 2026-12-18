@@ -8,7 +8,7 @@ class ViewWatchTimeCounter {
 
   /// Starts or restarts the counter with thread safety
   void start() {
-    _timer = Timer.periodic(Duration(milliseconds: 250), (timer) {
+    _timer = Timer.periodic(const Duration(milliseconds: 250), (timer) {
       if (!_isDisposed) {
         viewWatchTime = viewWatchTime + 250;
       }

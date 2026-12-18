@@ -221,7 +221,16 @@ class FastPixBaseBetterPlayer implements PlayerObserver {
     }
   }
 
-  void _oniOSPlayerEvent(BetterPlayerEvent event) {
+  void _oniOSPlayerEvent(BetterPlayerEvent event) =>
+      _handlePlayerEvent(event, ignoreRepeatedSeeks: true);
+
+  void _onPlayerEvent(BetterPlayerEvent event) =>
+      _handlePlayerEvent(event, ignoreRepeatedSeeks: false);
+
+  void _handlePlayerEvent(
+    BetterPlayerEvent event, {
+    required bool ignoreRepeatedSeeks,
+  }) {
     if (!_isPlayerResolutionCalculationDone) {
       _calculatePlayerSize();
     }
@@ -231,34 +240,11 @@ class FastPixBaseBetterPlayer implements PlayerObserver {
         break;
 
       case BetterPlayerEventType.progress:
-        _calculatePlayerSize();
-        if (_lastDispatchedEvent == PlayerEvent.buffering) {
-          _tryDispatch(PlayerEvent.buffered);
-        }
-        if (_lastDispatchedEvent == PlayerEvent.seeking) {
-          _tryDispatch(PlayerEvent.seeked);
-        }
-        if (_lastDispatchedEvent == PlayerEvent.seeked) {
-          _tryDispatch(PlayerEvent.play);
-        }
-        if (_lastDispatchedEvent == PlayerEvent.play) {
-          _tryDispatch(PlayerEvent.playing);
-        }
+        _onProgress();
         break;
 
       case BetterPlayerEventType.finished:
-        final now = DateTime.now();
-        if (_lastEndedAt != null &&
-            now.difference(_lastEndedAt!).inSeconds < 2) {
-          return;
-        }
-        _lastEndedAt = now;
-        if (!_isEndedCalled) {
-          _isEndedCalled = true;
-          _lastEndedAt = now;
-          _tryDispatch(PlayerEvent.pause);
-          _tryDispatch(PlayerEvent.ended);
-        }
+        _onFinished();
         break;
 
       case BetterPlayerEventType.changedTrack:
@@ -278,20 +264,8 @@ class FastPixBaseBetterPlayer implements PlayerObserver {
         break;
 
       case BetterPlayerEventType.seekTo:
-        final now = DateTime.now();
-        if (_lastSeekAt != null &&
-            now.difference(_lastSeekAt!).inMilliseconds < 500) {
-          return;
-        }
-        _lastSeekAt = now;
-        if (_lastDispatchedEvent == PlayerEvent.seeking) {
-          _tryDispatch(PlayerEvent.seeked);
-        }
-        if (_lastDispatchedEvent == PlayerEvent.buffering) {
-          _tryDispatch(PlayerEvent.buffered);
-        }
-        _tryDispatch(PlayerEvent.pause);
-        _tryDispatch(PlayerEvent.seeking);
+        if (ignoreRepeatedSeeks && _isRepeatedSeek()) return;
+        _onSeek();
         break;
 
       case BetterPlayerEventType.exception:
@@ -303,80 +277,56 @@ class FastPixBaseBetterPlayer implements PlayerObserver {
     }
   }
 
-  void _onPlayerEvent(BetterPlayerEvent event) {
-    if (!_isPlayerResolutionCalculationDone) {
-      _calculatePlayerSize();
+  void _onProgress() {
+    _calculatePlayerSize();
+    // In this order: each dispatch can make the next one due.
+    if (_lastDispatchedEvent == PlayerEvent.buffering) {
+      _tryDispatch(PlayerEvent.buffered);
     }
-    switch (event.betterPlayerEventType) {
-      case BetterPlayerEventType.play:
-        _tryDispatch(PlayerEvent.play);
-        break;
-
-      case BetterPlayerEventType.progress:
-        _calculatePlayerSize();
-        if (_lastDispatchedEvent == PlayerEvent.buffering) {
-          _tryDispatch(PlayerEvent.buffered);
-        }
-        if (_lastDispatchedEvent == PlayerEvent.seeking) {
-          _tryDispatch(PlayerEvent.seeked);
-        }
-        if (_lastDispatchedEvent == PlayerEvent.seeked) {
-          _tryDispatch(PlayerEvent.play);
-        }
-        if (_lastDispatchedEvent == PlayerEvent.play) {
-          _tryDispatch(PlayerEvent.playing);
-        }
-        break;
-
-      case BetterPlayerEventType.finished:
-        final now = DateTime.now();
-        if (_lastEndedAt != null &&
-            now.difference(_lastEndedAt!).inSeconds < 2) {
-          return;
-        }
-        _lastEndedAt = now;
-        if (!_isEndedCalled) {
-          _isEndedCalled = true;
-          _lastEndedAt = now;
-          _tryDispatch(PlayerEvent.pause);
-          _tryDispatch(PlayerEvent.ended);
-        }
-        break;
-
-      case BetterPlayerEventType.changedTrack:
-        _tryDispatch(PlayerEvent.variantChanged, event: event);
-        break;
-
-      case BetterPlayerEventType.bufferingStart:
-        _tryDispatch(PlayerEvent.buffering);
-        break;
-
-      case BetterPlayerEventType.bufferingEnd:
-        _tryDispatch(PlayerEvent.buffered);
-        break;
-
-      case BetterPlayerEventType.pause:
-        _tryDispatch(PlayerEvent.pause);
-        break;
-
-      case BetterPlayerEventType.seekTo:
-        if (_lastDispatchedEvent == PlayerEvent.seeking) {
-          _tryDispatch(PlayerEvent.seeked);
-        }
-        if (_lastDispatchedEvent == PlayerEvent.buffering) {
-          _tryDispatch(PlayerEvent.buffered);
-        }
-        _tryDispatch(PlayerEvent.pause);
-        _tryDispatch(PlayerEvent.seeking);
-        break;
-
-      case BetterPlayerEventType.exception:
-        _tryDispatch(PlayerEvent.error, event: event);
-        break;
-
-      default:
-        break;
+    if (_lastDispatchedEvent == PlayerEvent.seeking) {
+      _tryDispatch(PlayerEvent.seeked);
     }
+    if (_lastDispatchedEvent == PlayerEvent.seeked) {
+      _tryDispatch(PlayerEvent.play);
+    }
+    if (_lastDispatchedEvent == PlayerEvent.play) {
+      _tryDispatch(PlayerEvent.playing);
+    }
+  }
+
+  void _onFinished() {
+    final now = DateTime.now();
+    if (_lastEndedAt != null && now.difference(_lastEndedAt!).inSeconds < 2) {
+      return;
+    }
+    _lastEndedAt = now;
+    if (!_isEndedCalled) {
+      _isEndedCalled = true;
+      _tryDispatch(PlayerEvent.pause);
+      _tryDispatch(PlayerEvent.ended);
+    }
+  }
+
+  /// Whether a seek was already handled in the last 500 ms.
+  bool _isRepeatedSeek() {
+    final now = DateTime.now();
+    if (_lastSeekAt != null &&
+        now.difference(_lastSeekAt!).inMilliseconds < 500) {
+      return true;
+    }
+    _lastSeekAt = now;
+    return false;
+  }
+
+  void _onSeek() {
+    if (_lastDispatchedEvent == PlayerEvent.seeking) {
+      _tryDispatch(PlayerEvent.seeked);
+    }
+    if (_lastDispatchedEvent == PlayerEvent.buffering) {
+      _tryDispatch(PlayerEvent.buffered);
+    }
+    _tryDispatch(PlayerEvent.pause);
+    _tryDispatch(PlayerEvent.seeking);
   }
 
   void _handleChangedTrackEvent(BetterPlayerEvent event) {

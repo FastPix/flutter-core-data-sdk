@@ -140,7 +140,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   void _initializePlayer() {
     _betterPlayerController = BetterPlayerController(
-      BetterPlayerConfiguration(autoPlay: true, looping: false),
+      const BetterPlayerConfiguration(autoPlay: true, looping: false),
       betterPlayerDataSource: BetterPlayerDataSource(
         BetterPlayerDataSourceType.network,
         widget.video.url,
@@ -154,8 +154,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _fastPixPlayer =
         FastPixBaseVideoPlayerBuilder(
           playerController: _betterPlayerController,
-          workspaceId: 'workspace-id',
-          viewerId: Uuid().v4(),
+          workspaceId: 'your-workspace-id',
+          beaconUrl: 'your-beacon-url', 
+          viewerId: const Uuid().v4(),
         )
             .setVideoData(
           VideoData(

@@ -7,6 +7,7 @@ import 'package:fastpix_flutter_core_data/src/logger/metrics_logger.dart';
 import 'package:fastpix_flutter_core_data/src/services/service_locator.dart';
 import 'package:fastpix_flutter_core_data/src/services/configuration/configuration_service.dart';
 import 'package:fastpix_flutter_core_data/src/storage/event_store.dart';
+import 'package:fastpix_flutter_core_data/src/util/device_info_helper.dart';
 import 'package:fastpix_flutter_core_data/src/util/utils.dart';
 
 class SessionExpiredException implements Exception {
@@ -39,6 +40,10 @@ class EventDispatcher {
   /// Sentinel key used to thread a stored event's DB row id alongside its
   /// payload while it traverses the in-memory queue. Stripped before send.
   static const String _dbIdKey = '_dbId';
+
+  // Log event names used in more than one place.
+  static const String _flushDone = 'flush:done';
+  static const String _batchSkipped = 'batch:skipped';
 
   final EventStore _store = EventStore.instance;
 
@@ -308,13 +313,13 @@ class EventDispatcher {
       if (_eventQueue.isEmpty &&
           _overflowQueue.isEmpty &&
           _failedEvents.isEmpty) {
-        MetricsLogger.debug('flush:done', {'reason': 'drained'});
+        MetricsLogger.debug(_flushDone, {'reason': 'drained'});
         return;
       }
       await _processEvents();
       // If the network is gone we won't make progress; bail rather than spin.
       if (!_isNetworkAvailable) {
-        MetricsLogger.debug('flush:done', {
+        MetricsLogger.debug(_flushDone, {
           'reason': 'network_unavailable',
           'mainQueueRemaining': _eventQueue.length,
           'overflowRemaining': _overflowQueue.length,
@@ -323,7 +328,7 @@ class EventDispatcher {
         return;
       }
     }
-    MetricsLogger.debug('flush:done', {
+    MetricsLogger.debug(_flushDone, {
       'reason': 'timeout',
       'mainQueueRemaining': _eventQueue.length,
       'overflowRemaining': _overflowQueue.length,
@@ -332,161 +337,17 @@ class EventDispatcher {
   }
 
   Future<void> _processEvents() async {
-    // Make every silent bail visible — these are the points where a missing
-    // batch:starting log usually originates.
-    if (_isSending) {
-      /*MetricsLogger.debug('batch:skipped', {
-        'reason': 'already_sending',
-        'mainQueueSize': _eventQueue.length,
-        'failedSize': _failedEvents.length,
-      });*/
-      return;
-    }
-    if (_eventQueue.isEmpty &&
-        _failedEvents.isEmpty &&
-        _overflowQueue.isEmpty) {
-      MetricsLogger.debug('batch:skipped', {'reason': 'all_queues_empty'});
-      return;
-    }
-
-    // Check network availability before processing
-    if (!_isNetworkAvailable) {
-      MetricsLogger.debug('batch:skipped', {
-        'reason': 'network_unavailable',
-        'mainQueueSize': _eventQueue.length,
-      });
-      _waitForNetwork();
-      return;
-    }
+    if (!_canSendBatch()) return;
 
     _isSending = true;
 
     try {
-      // Move events from overflow queue to main queue if space available
-      while (_overflowQueue.isNotEmpty && _eventQueue.length < maxQueueSize) {
-        _eventQueue.add(_overflowQueue.removeFirst());
-        _log('Moved event from overflow queue to main queue');
-      }
-
-      // All previously-failed events are eligible for retry (no hard cap).
-      final retryEvents = _failedEvents.keys.toList();
-
-      // Calculate how many new events we can process
-      final availableBatchSize = maxBatchSize - retryEvents.length;
-      final newEvents = _eventQueue.take(availableBatchSize).toList();
-
-      // Combine failed events with new events
-      final eventsToSend = [...retryEvents, ...newEvents];
-
-      // Remove sent events from queues
-      for (final event in eventsToSend) {
-        _failedEvents.remove(event);
-      }
-      for (var i = 0; i < newEvents.length; i++) {
-        _eventQueue.removeFirst();
-      }
-
-      if (eventsToSend.isEmpty) {
-        MetricsLogger.debug('batch:skipped', {'reason': 'eventsToSend_empty'});
+      final batch = _takeBatch();
+      if (batch.retryEvents.isEmpty && batch.newEvents.isEmpty) {
+        MetricsLogger.debug(_batchSkipped, {'reason': 'eventsToSend_empty'});
         return;
       }
-
-      // Backend enforces "one viewId per HTTP request" — a mixed-viewId
-      // batch gets 400'd ("Inconsistent values across events"). So we group
-      // by veid, sort viewIds by their oldest event's timestamp (drain-old-
-      // before-new per the SDK brief), and send ONE POST per viewId. On
-      // first failure we stop, re-queue the rest, and back off — that way
-      // a poisoned old viewId can't starve newer ones forever (because the
-      // backoff still lets the periodic timer retry the same viewId next
-      // tick; if it keeps 400ing, that's a separate "drop on 4xx" concern).
-      final groups = _groupByViewId(eventsToSend);
-      final orderedViewIds = _viewIdsOldestFirst(groups);
-
-      MetricsLogger.debug('batch:starting', {
-        'totalEvents': eventsToSend.length,
-        'viewIdCount': orderedViewIds.length,
-        'viewIdOrder': orderedViewIds,
-        'retryEvents': retryEvents.length,
-        'newEvents': newEvents.length,
-        'mainQueueRemaining': _eventQueue.length,
-        'overflowRemaining': _overflowQueue.length,
-        'evnaCounts': _summarizeByEvna(eventsToSend),
-      });
-
-      int sentBatches = 0;
-      int sentEvents = 0;
-      bool failed = false;
-
-      for (var i = 0; i < orderedViewIds.length; i++) {
-        final viewId = orderedViewIds[i];
-        final group = groups[viewId]!;
-        final stopwatch = Stopwatch()..start();
-        MetricsLogger.debug('viewBatch:posting', {
-          'viewId': viewId,
-          'eventCount': group.length,
-          'evnaCounts': _summarizeByEvna(group),
-        });
-        final success = await sendEventsToServer(group);
-        stopwatch.stop();
-
-        if (success) {
-          sentBatches++;
-          sentEvents += group.length;
-          final sentIds = group
-              .map((e) => e[_dbIdKey])
-              .whereType<int>()
-              .toList();
-          if (sentIds.isNotEmpty) {
-            await _store.deleteByIds(sentIds);
-          }
-          MetricsLogger.debug('viewBatch:success', {
-            'viewId': viewId,
-            'eventCount': group.length,
-            'durationMs': stopwatch.elapsedMilliseconds,
-            'deletedFromStore': sentIds.length,
-          });
-        } else {
-          // Re-queue this viewId AND all subsequent viewIds we haven't
-          // attempted yet — preserves drain-old-before-new ordering on
-          // the next tick.
-          failed = true;
-          for (var j = i; j < orderedViewIds.length; j++) {
-            for (final ev in groups[orderedViewIds[j]]!) {
-              _failedEvents[ev] = (_failedEvents[ev] ?? 0) + 1;
-            }
-          }
-          _consecutiveFailures++;
-          final backoff =
-              _isNetworkAvailable ? _backoffDelay() : Duration.zero;
-          MetricsLogger.debug('viewBatch:failed', {
-            'viewId': viewId,
-            'eventCount': group.length,
-            'durationMs': stopwatch.elapsedMilliseconds,
-            'consecutiveFailures': _consecutiveFailures,
-            'parkedForRetry': _failedEvents.length,
-            'remainingViewIds':
-                orderedViewIds.length - i - 1,
-            'nextBackoffMs': backoff.inMilliseconds,
-            'networkAvailable': _isNetworkAvailable,
-          });
-          if (!_isNetworkAvailable) {
-            _waitForNetwork();
-          } else {
-            await Future.delayed(backoff);
-          }
-          break;
-        }
-      }
-
-      if (!failed) {
-        _consecutiveFailures = 0;
-      }
-      MetricsLogger.debug('batch:done', {
-        'sentBatches': sentBatches,
-        'sentEvents': sentEvents,
-        'totalViewIds': orderedViewIds.length,
-        'parkedForRetry': _failedEvents.length,
-      });
+      await _sendBatch(batch.retryEvents, batch.newEvents);
     } catch (e) {
       MetricsLogger.logError('Error processing events', e);
 
@@ -497,6 +358,170 @@ class EventDispatcher {
       }
     } finally {
       _isSending = false;
+    }
+  }
+
+  /// Whether a batch can be sent now. Starts waiting for the network when
+  /// that is what is missing.
+  bool _canSendBatch() {
+    if (_isSending) return false;
+
+    // Make the other silent bails visible — these are the points where a
+    // missing batch:starting log usually originates.
+    if (_eventQueue.isEmpty &&
+        _failedEvents.isEmpty &&
+        _overflowQueue.isEmpty) {
+      MetricsLogger.debug(_batchSkipped, {'reason': 'all_queues_empty'});
+      return false;
+    }
+
+    // Check network availability before processing
+    if (!_isNetworkAvailable) {
+      MetricsLogger.debug(_batchSkipped, {
+        'reason': 'network_unavailable',
+        'mainQueueSize': _eventQueue.length,
+      });
+      _waitForNetwork();
+      return false;
+    }
+    return true;
+  }
+
+  /// Removes the next batch from the queues: every event waiting for a retry,
+  /// then new ones up to [maxBatchSize].
+  ({
+    List<Map<String, dynamic>> retryEvents,
+    List<Map<String, dynamic>> newEvents,
+  }) _takeBatch() {
+    // Move events from overflow queue to main queue if space available
+    while (_overflowQueue.isNotEmpty && _eventQueue.length < maxQueueSize) {
+      _eventQueue.add(_overflowQueue.removeFirst());
+      _log('Moved event from overflow queue to main queue');
+    }
+
+    // All previously-failed events are eligible for retry (no hard cap).
+    final retryEvents = _failedEvents.keys.toList();
+
+    // Calculate how many new events we can process
+    final availableBatchSize = maxBatchSize - retryEvents.length;
+    final newEvents = _eventQueue.take(availableBatchSize).toList();
+
+    // Remove sent events from queues
+    for (final event in retryEvents) {
+      _failedEvents.remove(event);
+    }
+    for (var i = 0; i < newEvents.length; i++) {
+      _eventQueue.removeFirst();
+    }
+    return (retryEvents: retryEvents, newEvents: newEvents);
+  }
+
+  /// Sends a batch taken by [_takeBatch], re-queueing what could not be sent.
+  Future<void> _sendBatch(List<Map<String, dynamic>> retryEvents,
+      List<Map<String, dynamic>> newEvents) async {
+    final eventsToSend = [...retryEvents, ...newEvents];
+
+    // Backend enforces "one viewId per HTTP request" — a mixed-viewId
+    // batch gets 400'd ("Inconsistent values across events"). So we group
+    // by veid, sort viewIds by their oldest event's timestamp (drain-old-
+    // before-new per the SDK brief), and send ONE POST per viewId. On
+    // first failure we stop, re-queue the rest, and back off — that way
+    // a poisoned old viewId can't starve newer ones forever (because the
+    // backoff still lets the periodic timer retry the same viewId next
+    // tick; if it keeps 400ing, that's a separate "drop on 4xx" concern).
+    final groups = _groupByViewId(eventsToSend);
+    final orderedViewIds = _viewIdsOldestFirst(groups);
+
+    MetricsLogger.debug('batch:starting', {
+      'totalEvents': eventsToSend.length,
+      'viewIdCount': orderedViewIds.length,
+      'viewIdOrder': orderedViewIds,
+      'retryEvents': retryEvents.length,
+      'newEvents': newEvents.length,
+      'mainQueueRemaining': _eventQueue.length,
+      'overflowRemaining': _overflowQueue.length,
+      'evnaCounts': _summarizeByEvna(eventsToSend),
+    });
+
+    int sentBatches = 0;
+    int sentEvents = 0;
+    bool failed = false;
+
+    for (var i = 0; i < orderedViewIds.length; i++) {
+      final viewId = orderedViewIds[i];
+      final group = groups[viewId]!;
+      final stopwatch = Stopwatch()..start();
+      MetricsLogger.debug('viewBatch:posting', {
+        'viewId': viewId,
+        'eventCount': group.length,
+        'evnaCounts': _summarizeByEvna(group),
+      });
+      final success = await sendEventsToServer(group);
+      stopwatch.stop();
+
+      if (!success) {
+        failed = true;
+        // This viewId AND all subsequent viewIds we haven't attempted yet —
+        // preserves drain-old-before-new ordering on the next tick.
+        final unsent = [
+          for (final id in orderedViewIds.skip(i)) groups[id]!,
+        ];
+        await _onViewBatchFailed(viewId, unsent, stopwatch.elapsedMilliseconds);
+        break;
+      }
+      sentBatches++;
+      sentEvents += group.length;
+      await _onViewBatchSent(viewId, group, stopwatch.elapsedMilliseconds);
+    }
+
+    if (!failed) {
+      _consecutiveFailures = 0;
+    }
+    MetricsLogger.debug('batch:done', {
+      'sentBatches': sentBatches,
+      'sentEvents': sentEvents,
+      'totalViewIds': orderedViewIds.length,
+      'parkedForRetry': _failedEvents.length,
+    });
+  }
+
+  /// Deletes a sent view's events from the store.
+  Future<void> _onViewBatchSent(String viewId,
+      List<Map<String, dynamic>> group, int durationMs) async {
+    final sentIds = group.map((e) => e[_dbIdKey]).whereType<int>().toList();
+    if (sentIds.isNotEmpty) {
+      await _store.deleteByIds(sentIds);
+    }
+    MetricsLogger.debug('viewBatch:success', {
+      'viewId': viewId,
+      'eventCount': group.length,
+      'durationMs': durationMs,
+      'deletedFromStore': sentIds.length,
+    });
+  }
+
+  /// Re-queues [unsent], the failed view's events first, then backs off.
+  Future<void> _onViewBatchFailed(String viewId,
+      List<List<Map<String, dynamic>>> unsent, int durationMs) async {
+    for (final event in unsent.expand((group) => group)) {
+      _failedEvents[event] = (_failedEvents[event] ?? 0) + 1;
+    }
+    _consecutiveFailures++;
+    final backoff = _isNetworkAvailable ? _backoffDelay() : Duration.zero;
+    MetricsLogger.debug('viewBatch:failed', {
+      'viewId': viewId,
+      'eventCount': unsent.first.length,
+      'durationMs': durationMs,
+      'consecutiveFailures': _consecutiveFailures,
+      'parkedForRetry': _failedEvents.length,
+      'remainingViewIds': unsent.length - 1,
+      'nextBackoffMs': backoff.inMilliseconds,
+      'networkAvailable': _isNetworkAvailable,
+    });
+    if (!_isNetworkAvailable) {
+      _waitForNetwork();
+    } else {
+      await Future.delayed(backoff);
     }
   }
 
@@ -582,9 +607,20 @@ class EventDispatcher {
         'body': body,
       });
 
+      String? userAgent;
+      try {
+        userAgent = await DeviceInfoHelper.getUserAgent();
+      } catch (_) {
+        // Upload anyway, with Dart's default User-Agent.
+      }
+
       final stopwatch = Stopwatch()..start();
       final http.Response response = await http
-          .post(Uri.parse(baseUrl), body: body)
+          .post(
+            Uri.parse(baseUrl),
+            headers: {if (userAgent != null) 'User-Agent': userAgent},
+            body: body,
+          )
           .timeout(httpTimeout);
       stopwatch.stop();
 

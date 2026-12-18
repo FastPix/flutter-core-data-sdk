@@ -5,6 +5,7 @@ import 'package:fastpix_flutter_core_data/src/dispatcher/submission_pipeline.dar
 import 'package:fastpix_flutter_core_data/src/event/ended_event.dart';
 import 'package:fastpix_flutter_core_data/src/logger/metrics_logger.dart';
 import 'package:fastpix_flutter_core_data/src/model/change_track.dart';
+import 'package:fastpix_flutter_core_data/src/util/fastpix_manifest.dart';
 import 'package:fastpix_flutter_core_data/src/util/scaling_tracker.dart';
 import 'package:fastpix_flutter_core_data/src/util/view_watch_time_counter.dart';
 import '../fastpix_flutter_core_data.dart';
@@ -26,6 +27,10 @@ class FastPixMetrics {
   // → State.dispose() → disposeMetrix()) and once by AppLifecycleHandler on
   // detached (OS-driven app kill). Guard so the second call is a no-op.
   bool _isDisposed = false;
+
+  // Hosts may dispatch viewBegin more than once; one manifest request is
+  // enough per view.
+  bool _manifestReported = false;
 
   // Drains EventSubmissions in submission order. Replaces the old dispatch
   // lock, which deadlocked when an event's builder hung (e.g., a player
@@ -274,7 +279,32 @@ class FastPixMetrics {
         event == PlayerEvent.viewCompleted) {
       unawaited(_eventDispatcher.flushNow());
     }
+    if (event == PlayerEvent.viewBegin) unawaited(_reportManifest());
     MetricsLogger.debug('process:done', {'event': event.name});
+  }
+
+  /// Sends the FastPix playlist URL as a manifest `requestCompleted`, as the
+  /// web SDK does, so the backend can read the media ID from it.
+  ///
+  /// The SDK fetches the manifest itself because Flutter players do not
+  /// expose their network requests. Sizes and timings are left out: they
+  /// would describe this request, not the player's.
+  Future<void> _reportManifest() async {
+    if (_manifestReported) return;
+    _manifestReported = true;
+    try {
+      final url = await fetchFastPixPlaylistUrl(
+          playerObserver.sourceUrl() ?? _configService.videoData?.videoSourceUrl);
+      if (url == null || _isDisposed) return;
+      await dispatchEvent(PlayerEvent.requestCompleted, attributes: {
+        'requestId': _configService.generateUUID(),
+        'requestUrl': url.toString(),
+        'requestMethod': 'manifest',
+        'requestHostName': url.host,
+      });
+    } catch (_) {
+      // Analytics only: a failed manifest request must not affect the view.
+    }
   }
 
   /// Builds and dispatches viewCompleted at dispose time, **bypassing the

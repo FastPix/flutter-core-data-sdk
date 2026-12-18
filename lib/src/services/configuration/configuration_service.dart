@@ -8,7 +8,7 @@ import 'configuration_state.dart';
 
 class ConfigurationService extends ChangeNotifier {
   ConfigurationState _state = ConfigurationState();
-  final _uuid = Uuid();
+  final _uuid = const Uuid();
 
   ConfigurationState get state => _state;
 

@@ -271,7 +271,7 @@ class ViewBeginEvent extends BaseEvent {
       videoContentType: videoData?.videoContentType ?? observer?.mimeType(),
       videoVariant: videoData?.videoVariant,
       applicationName: deviceInfo['packageName'],
-      applicationVersion: null,
+      applicationVersion: deviceInfo['appVersion'],
       drmType: videoData?.videoDrmType,
       preLoad: observer?.preLoad().toString(),
       videoCDN: videoData?.videoCDN,

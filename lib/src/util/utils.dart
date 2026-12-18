@@ -2,7 +2,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:uuid/uuid.dart';
 
 class Utils {
-  static final Uuid _uuid = Uuid();
+  static const Uuid _uuid = Uuid();
 
   static String getVideoTypeFromUrl(String url) {
     final uri = Uri.tryParse(url);
